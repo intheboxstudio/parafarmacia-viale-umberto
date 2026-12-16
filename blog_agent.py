@@ -2,7 +2,9 @@
 Blog Agent — Parafarmacia Erboristeria Viale Umberto 1°
 =========================================================
 
-Agente AI che il martedì, il giovedì e il sabato alle 10:00 (Europe/Rome):
+Agente AI che pubblica 3 articoli a settimana (uno ogni 2 giorni almeno).
+Il workflow lo lancia ogni giorno e il gate `can_publish` decide se tocca
+a questo run: così un cron in ritardo non salta la pubblicazione.
   1. Scopre un argomento ricercato dalle persone nei settori
      naturopatia, omeopatia, erboristeria, cura del corpo.
   2. Cerca fonti autorevoli sull'argomento.
@@ -45,7 +47,7 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,7 +62,6 @@ from generate_blog_pages import article_path, build_sitemap, render_article_page
 # ============================================================================
 
 ROME_TZ = ZoneInfo("Europe/Rome")
-PUBLISH_HOUR = 10  # 10:00 ora italiana
 
 # Marchi e prodotti attualmente approvati per i consigli a fine articolo.
 # IMPORTANTE: la parafarmacia NON ha tutto il catalogo di ogni marchio, quindi
@@ -280,6 +281,51 @@ logging.basicConfig(
 log = logging.getLogger("blog_agent")
 
 
+def actions_error(message: str) -> None:
+    """Logga l'errore e, su GitHub Actions, lo pubblica come annotation.
+
+    Senza annotation la mail di notifica dice solo "All jobs have failed" /
+    "Process completed with exit code 1", e per capire cosa sia successo
+    bisogna aprire i log del run. Con `::error::` il motivo vero finisce
+    direttamente nella mail.
+    """
+    log.error(message)
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+        # Le annotation non ammettono newline: le annulliamo in spazi.
+        print("::error::" + " ".join(message.split()), flush=True)
+
+
+def diagnose_failure(exc: Exception) -> str:
+    """Traduce le cause di fallimento ricorrenti in un messaggio azionabile.
+
+    Sono tutte cose che NON si risolvono nel codice (credito finito, chiave
+    revocata, quota), quindi il messaggio deve dire subito dove intervenire.
+    """
+    text = str(exc)
+    if "credit balance is too low" in text:
+        return (
+            "Credito Anthropic esaurito: nessun articolo pubblicato. "
+            "Ricarica su console.anthropic.com, sezione Plans & Billing, poi rilancia "
+            "il workflow a mano (Actions > Blog Agent > Run workflow)."
+        )
+    if "authentication_error" in text or "invalid x-api-key" in text:
+        return (
+            "ANTHROPIC_API_KEY non valida o revocata: rigenera la chiave su "
+            "console.anthropic.com e aggiorna il secret ANTHROPIC_API_KEY del repo."
+        )
+    if "rate_limit_error" in text or "429" in text:
+        return (
+            "Rate limit Anthropic raggiunto: nessun articolo pubblicato. "
+            "Rilancia il workflow più tardi (Actions > Blog Agent > Run workflow)."
+        )
+    if "Bad credentials" in text or "401" in text:
+        return (
+            "Token GitHub non valido o scaduto: rigenera il PAT e aggiorna il "
+            "secret GH_PAT del repo."
+        )
+    return f"Pipeline fallita: {exc}"
+
+
 # ============================================================================
 # MODELLI DATI
 # ============================================================================
@@ -365,36 +411,47 @@ def category_label(category: str) -> str:
     }.get(category, category.capitalize())
 
 
-# Giorni della settimana in cui l'agente pubblica.
-# weekday(): 0=lunedì, 1=martedì, 2=mercoledì, 3=giovedì, 4=venerdì, 5=sabato, 6=domenica
-PUBLISH_WEEKDAYS = {1, 3, 5}  # martedì, giovedì, sabato
+# Ritmo di pubblicazione: 3 articoli a settimana, distanziati.
+POSTS_PER_WEEK = 3
+MIN_DAYS_BETWEEN_POSTS = 2
 
 
-def can_publish_today() -> tuple[bool, str]:
-    """Verifica che oggi sia un giorno valido per pubblicare.
+def can_publish(published_dates: list[str], today: date | None = None) -> tuple[bool, str]:
+    """Decide se questo run deve pubblicare, guardando SOLO le date già
+    pubblicate (parametro: le date ISO di articles.json).
 
-    Restituisce (ok, motivo). Se ok=False, il motivo spiega perché.
+    Prima il gate era "oggi è martedì/giovedì/sabato?" e questo ha fermato
+    il blog dall'8 dicembre 2026: il cron di GitHub Actions parte con ritardi
+    fino a ~20 ore (osservato: cron di martedì 08:00 UTC eseguito mercoledì
+    alle 04:05), il run cadeva in un giorno non previsto, skippava e
+    terminava verde senza pubblicare nulla.
 
-    NOTA: NON controlliamo più l'ora esatta. GitHub Actions cron ha
-    drift fino a 60 min sotto carico — se pretendessimo "esattamente
-    le 10" finiremmo per skippare quasi sempre (è il bug che hai visto
-    sui run da 16-34 secondi sempre verdi e mai produttivi).
-    Il controllo "giorno della settimana" + "anti-doppione" via
-    articles.json sono sufficienti a garantire una sola pubblicazione
-    nei giorni voluti.
+    Contando invece ritmo e distanza, il ritardo del cron non conta più:
+    qualunque giorno parta il run, pubblica se la settimana corrente non ha
+    ancora i suoi 3 articoli e l'ultimo è abbastanza vecchio. Questo sostituisce
+    anche il vecchio anti-doppione "ho già pubblicato oggi?" (0 giorni < 2).
     """
-    if os.getenv("FORCE_RUN", "").lower() in {"1", "true", "yes"}:
-        return True, "FORCE_RUN attivo"
-    if os.getenv("SKIP_TIME_CHECK", "").lower() in {"1", "true", "yes"}:
-        return True, "SKIP_TIME_CHECK attivo"
+    days = []
+    for d in published_dates:
+        try:
+            days.append(date.fromisoformat(str(d)[:10]))
+        except ValueError:
+            continue
 
-    now = datetime.now(ROME_TZ)
-    if now.weekday() not in PUBLISH_WEEKDAYS:
-        days_it = {0: "lunedì", 1: "martedì", 2: "mercoledì",
-                   3: "giovedì", 4: "venerdì", 5: "sabato", 6: "domenica"}
-        return False, f"oggi è {days_it[now.weekday()]} (pubblichiamo solo mar/gio/sab)"
+    today = today or datetime.now(ROME_TZ).date()
 
-    return True, "giorno di pubblicazione"
+    if days:
+        gap = (today - max(days)).days
+        if gap < MIN_DAYS_BETWEEN_POSTS:
+            return False, (f"ultimo articolo {gap} giorni fa "
+                           f"(ne servono almeno {MIN_DAYS_BETWEEN_POSTS})")
+
+    monday = today - timedelta(days=today.weekday())
+    this_week = sum(1 for d in days if d >= monday)
+    if this_week >= POSTS_PER_WEEK:
+        return False, f"questa settimana ci sono già {this_week} articoli"
+
+    return True, f"{this_week}/{POSTS_PER_WEEK} articoli questa settimana"
 
 
 # ============================================================================
@@ -1054,32 +1111,19 @@ class GitPublisher:
         r.raise_for_status()
         log.info("Immagine pubblicata")
 
-    def already_published_today(self) -> bool:
-        """Anti-doppione: True se articles.json contiene già un articolo
-        con data odierna (Europe/Rome).
-
-        Indispensabile perché il workflow schedula due cron (CEST + CET)
-        per coprire il cambio d'ora. Nei giorni in cui entrambi partono,
-        questo check fa skippare il secondo run.
-        """
+    def get_published_dates(self) -> list[str]:
+        """Date ISO degli articoli già pubblicati, lette da articles.json
+        su GitHub (il repo locale del runner può essere indietro)."""
         result = self._get_file("articles.json")
         if result is None:
-            return False
+            return []
         content, _sha = result
         try:
             feed = json.loads(content)
         except json.JSONDecodeError:
             log.warning("articles.json non parsabile, procedo come se vuoto")
-            return False
-
-        today = datetime.now(ROME_TZ).strftime("%Y-%m-%d")
-        for art in feed.get("articles", []):
-            art_date = (art.get("date") or "")[:10]
-            if art_date == today:
-                log.info("Articolo di oggi (%s) già presente: %s",
-                         today, art.get("slug", "?"))
-                return True
-        return False
+            return []
+        return [art.get("date", "") for art in feed.get("articles", [])]
 
     def get_recent_image_ids(self, limit: int = 30) -> set[str]:
         """Restituisce gli id delle foto Unsplash usate negli ultimi `limit`
@@ -1168,7 +1212,10 @@ class BlogAgent:
     def _require_env(name: str) -> str:
         val = os.getenv(name)
         if not val:
-            log.error("Variabile d'ambiente mancante: %s", name)
+            actions_error(
+                f"Secret mancante o vuoto: {name}. Controlla Settings > Secrets "
+                f"and variables > Actions nel repo."
+            )
             sys.exit(1)
         return val
 
@@ -1179,19 +1226,15 @@ class BlogAgent:
         log.info("Blog Agent — run del %s", now.isoformat())
         log.info("=" * 70)
 
-        # Check giorno: pubblichiamo solo martedì/giovedì/sabato.
-        ok, reason = can_publish_today()
-        if not ok:
-            log.info("Skip: %s. Usa FORCE_RUN=true per testare.", reason)
-            return
-
-        # Anti-doppione: se l'altro cron del giorno (CEST/CET) ha già
-        # pubblicato, abortiamo silenziosamente. In FORCE_RUN bypassiamo
-        # questo check così possiamo testare a piacere.
+        # Gate unico: ritmo (3/settimana, distanziati), non giorno della
+        # settimana — il cron di GitHub arriva quando vuole.
         force_run = os.getenv("FORCE_RUN", "").lower() in {"1", "true", "yes"}
-        if not force_run and self.publisher.already_published_today():
-            log.info("Articolo di oggi già pubblicato. Skip.")
-            return
+        if not force_run:
+            ok, reason = can_publish(self.publisher.get_published_dates())
+            if not ok:
+                log.info("Skip: %s. Usa FORCE_RUN=true per forzare.", reason)
+                return
+            log.info("Pubblico: %s", reason)
 
         try:
             # 1-3. Discovery + generazione, con doppio anti-doppione:
@@ -1287,6 +1330,7 @@ class BlogAgent:
 
         except Exception as exc:
             log.exception("✗ Pipeline fallita: %s", exc)
+            actions_error(diagnose_failure(exc))
             sys.exit(1)
 
 

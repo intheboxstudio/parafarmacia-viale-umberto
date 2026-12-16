@@ -1,28 +1,24 @@
 name: Blog Agent — daily post
 
-# ─────────────────────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 # SCHEDULING
-# ─────────────────────────────────────────────────────────────────────────────
-# Pubblichiamo SOLO martedì (2), giovedì (4) e sabato (6).
+# ---------------------------------------------------------------------------
+# Il workflow parte OGNI GIORNO; è blog_agent.can_publish() a decidere se
+# questo run deve pubblicare (3 articoli a settimana, almeno 2 giorni di
+# distanza). Nei giorni "di troppo" il run esce subito, verde, senza spendere
+# nulla.
 #
-# L'Italia oscilla tra due fusi orari:
-#   - CEST (estate, UTC+2) → 10:00 IT = 08:00 UTC
-#   - CET  (inverno, UTC+1) → 10:00 IT = 09:00 UTC
-#
-# Schedulando entrambi i cron, copriamo automaticamente il cambio d'ora
-# legale/solare. Lo script Python ha un anti-doppione idempotente
-# (legge articles.json e abortisce se ha già pubblicato oggi), quindi
-# il run "sbagliato" del giorno termina senza fare danni.
-#
-# NOTA SUL DRIFT: GitHub Actions cron NON è preciso al minuto — può ritardare
-# anche di 30-60 min sotto carico. Per questo il check Python NON guarda
-# l'ora corrente ma controlla solo "ho già pubblicato oggi?".
-# ─────────────────────────────────────────────────────────────────────────────
+# Prima i cron erano due (mar/gio/sab, 08:00 e 09:00 UTC per coprire CET/CEST)
+# e lo script controllava il giorno della settimana. Non funziona: il cron di
+# GitHub Actions parte con ritardi fino a ~20 ore (il cron di martedì 08:00
+# UTC è partito mercoledì alle 04:05), il run cadeva in un giorno non
+# previsto e skippava. Risultato: nessun articolo dall'8 dicembre 2026, con
+# tutti i run verdi.
+# ---------------------------------------------------------------------------
 
 on:
   schedule:
-    - cron: '0 8 * * 2,4,6'   # 10:00 IT (CEST) — mar/gio/sab
-    - cron: '0 9 * * 2,4,6'   # 10:00 IT (CET)  — mar/gio/sab
+    - cron: '0 8 * * *'   # ogni giorno, ~09:00/10:00 IT (+ ritardo di GitHub)
 
   workflow_dispatch:
     inputs:
